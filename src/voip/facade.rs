@@ -2619,6 +2619,7 @@ fn spawn_direct_relay_waiter(
                     if !client.call_registry().is_current(&call_id, generation) {
                         return;
                     }
+                    log_offered_relays(&call_id, &ack.as_node_ref());
                     let relay = if let Some(error) = ack
                         .attrs
                         .get("error")
@@ -2739,6 +2740,37 @@ pub(crate) async fn send_caller_call_signal_host(
             _ => log::warn!("voip: no server ack for caller {what} for {call_id}"),
         }
     }));
+}
+
+/// Which relays the server offered for a call we placed. Media that goes only one way comes down to
+/// the relay each side took, and nothing else keeps what there was to choose from.
+fn log_offered_relays(call_id: &str, ack: &wacore_binary::NodeRef<'_>) {
+    use wacore::voip_control::relay_parse::{get_primary_ipv4_address, parse_relay_candidates};
+    let Some(candidates) = wacore::stanza::call::find_relay(ack).and_then(parse_relay_candidates)
+    else {
+        return;
+    };
+    let offered: Vec<String> = candidates
+        .iter()
+        .map(|candidate| {
+            let endpoint = &candidate.endpoint;
+            let address = get_primary_ipv4_address(endpoint)
+                .map(|(ip, port)| format!("{ip}:{port}"))
+                .unwrap_or_default();
+            format!(
+                "#{} {} {address} {:?} auth={} fna={} rtt={:?} peer_rtt={:?} xrtt={:?}",
+                endpoint.relay_id,
+                endpoint.relay_name,
+                candidate.kind,
+                endpoint.auth_token_id,
+                endpoint.is_fna,
+                endpoint.c2r_rtt_ms,
+                candidate.max_peer_c2r_rtt_ms,
+                candidate.xrtt_ms,
+            )
+        })
+        .collect();
+    log::info!("voip: relays offered for {call_id}: {}", offered.join(", "));
 }
 
 /// #1098: announce, as the caller, the relay we dial, the way the phone does for its own calls.
