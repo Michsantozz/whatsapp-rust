@@ -2629,7 +2629,7 @@ fn spawn_direct_relay_waiter(
                         Err(format!("the server rejected the offer: {error}"))
                     } else {
                         wacore::stanza::call::find_relay(&ack.as_node_ref())
-                            .and_then(wacore::voip_control::relay_parse::parse_relay_data)
+                            .and_then(wacore::voip_control::relay_parse::parse_caller_relay_data)
                             .ok_or_else(|| {
                                 "the server acked the offer but carried no relay".to_string()
                             })

@@ -382,6 +382,32 @@ pub fn parse_relay_candidates(relay_node: &NodeRef<'_>) -> Option<Vec<RelayCandi
     Some(candidates)
 }
 
+/// [`parse_relay_data`] for a call we placed: without its xpop relays, when it has any other to dial.
+///
+/// The server gives each side of a call an xpop relay of its own and names it to that side only; the
+/// other relays are the same on both. We announce and dial a single relay, so on our xpop one the
+/// peer hears us and has nowhere to send its own media: the call is answered and we receive nothing.
+pub fn parse_caller_relay_data(relay_node: &NodeRef<'_>) -> Option<RelayData> {
+    let mut relay = parse_relay_data(relay_node)?;
+    let shared: Vec<RelayEndpoint> = parse_relay_candidates(relay_node)?
+        .into_iter()
+        .filter(|candidate| candidate.kind == RelayCandidateKind::Normal)
+        .map(|candidate| candidate.endpoint)
+        .collect();
+    let dialable = |endpoint: &RelayEndpoint| {
+        !endpoint.is_fna
+            && get_primary_ipv4_address(endpoint).is_some()
+            && relay
+                .relay_tokens
+                .get(endpoint.token_id as usize)
+                .is_some_and(|token| !token.is_empty())
+    };
+    if shared.iter().any(dialable) {
+        relay.endpoints = shared;
+    }
+    Some(relay)
+}
+
 /// Find and parse the `<relay>` child of an ack node.
 pub fn parse_relay_data_from_ack(ack_node: &NodeRef<'_>) -> Option<RelayData> {
     let relay = ack_node
