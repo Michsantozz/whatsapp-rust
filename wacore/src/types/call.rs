@@ -543,6 +543,16 @@ impl IncomingCall {
         self.media.as_deref()
     }
 
+    /// The same, to change before the call is accepted. A call only has sound when both sides are on
+    /// one relay, and [`RelayData::endpoints`] is where the answer takes its own from: a host that
+    /// heard which one the caller announced (its `<relaylatency>`) leaves only that one here.
+    ///
+    /// [`RelayData::endpoints`]: crate::voip_control::relay_parse::RelayData::endpoints
+    #[cfg(feature = "voip-control")]
+    pub fn media_mut(&mut self) -> Option<&mut MediaOffer> {
+        self.media.as_deref_mut()
+    }
+
     /// Attach an `<offer>` media block carrying just the offerer's device capability.
     ///
     /// The media block is parser output, not something a consumer composes, so it is
