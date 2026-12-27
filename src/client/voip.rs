@@ -331,10 +331,9 @@ pub enum CallError {
     #[cfg(feature = "voip-control")]
     #[error("incoming offer does not advertise the selected audio rate {0}")]
     AudioFormatNotOffered(u32),
-    /// The peer's `<capability>` selected the audio codec the fixed encoded endpoint is not
-    /// producing. An [`EncodedAudioSource`](crate::voip::EncodedAudioSource) emits one codec for
-    /// the life of the call, so a call that would have to send the other one is refused instead of
-    /// answered one-way.
+    /// The peer's `<capability>` selected the audio codec the encoded endpoint is not producing.
+    /// That is known before the call is answered, so it is refused, to be retried on the right
+    /// codec, instead of answered one-way.
     #[cfg(feature = "voip-control")]
     #[error(
         "encoded audio is fixed at {configured:?} but the peer's capability selects {selected:?}"

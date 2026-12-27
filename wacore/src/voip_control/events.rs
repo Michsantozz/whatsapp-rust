@@ -134,7 +134,8 @@ pub enum CallEvent {
         source: MediaCodecDecisionSource,
         packets_observed: u32,
     },
-    /// The peer speaks one codec and this call's encoded source emits another, and neither can move.
+    /// The peer speaks one codec and this call's encoded source emits another, and neither can move:
+    /// the source gave no [`frames_in`](super::EncodedAudioSource::frames_in) that codec.
     AudioCodecSourceIsFixed {
         sending: MediaAudioCodec,
         peer_expects: MediaAudioCodec,

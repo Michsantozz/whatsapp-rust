@@ -3644,6 +3644,7 @@ mod udp_relay_e2e {
                     mic: mic_rx,
                     speaker: spk_tx,
                     encoded_audio_in: async_channel::bounded(1).1,
+                    encoded_audio_source: None,
                     encoded_audio_out: async_channel::bounded(1).0,
                     events: ev_tx,
                     rekey: None,

@@ -616,9 +616,9 @@ pub use crate::voip_control::CallEvent;
 /// in the stream the same way. It is reported as a drop all the same, because a source stuck in DTX
 /// against a peer that never hears comfort noise is worth seeing in the counters.
 fn translate_encoded_for_active_format(m: &MediaState, payload: &[u8]) -> Option<Vec<u8>> {
-    let escape_source = m.audio.format.codec == AudioCodec::Opus
-        && m.audio.format.rtp_profile == AudioRtpProfile::Mlow;
-    if !escape_source || m.active_format != m.audio.format.sibling_for(AudioCodec::Opus)? {
+    let escape_source = m.source_format.codec == AudioCodec::Opus
+        && m.source_format.rtp_profile == AudioRtpProfile::Mlow;
+    if !escape_source || m.active_format != m.source_format.sibling_for(AudioCodec::Opus)? {
         return None;
     }
     let mut translated = payload.to_vec();
@@ -692,6 +692,8 @@ struct MediaState {
     /// `codec` and `rtp_profile`. Swapping between them therefore changes no RTP header byte, no
     /// SSRC and no timestamp continuity, which is why this is a field rather than a reconfiguration.
     active_format: AudioFormat,
+    /// What an encoded call's source emits: the negotiated format, until the source follows a switch.
+    source_format: AudioFormat,
     audio_reception: RtpReceptionStats,
     /// Retained so the caller can re-derive the recv keys once the answering device is known (the
     /// callee's `<accept>` carries its device LID). See [`CallEngine::rekey_recv`].
@@ -1399,6 +1401,7 @@ impl CallEngine {
                 pipe,
                 audio: config.audio,
                 active_format: config.audio.format,
+                source_format: config.audio.format,
                 audio_reception: RtpReceptionStats::new(ReceptionConfig::default()),
                 call_key: config.call_key.clone(),
                 self_lid: config.self_lid.clone(),
@@ -3056,14 +3059,15 @@ impl CallEngine {
         if m.active_format == target {
             return Ok(());
         }
-        // An encoded call's outbound bytes come from a source the APPLICATION built, fixed to one
-        // codec for the life of the call. The switch still happens, because the RECEIVE side is
-        // what it is for -- the peer's packets have to be decoded and labelled as the grammar they
-        // are. The send side cannot follow: the engine can re-point its own encoder, not the
-        // application's source. `on_encoded_audio` stops transmitting those bytes rather than
-        // sending them under a profile that accepts any nonempty payload (the peer would hear
-        // noise), and this event is how the application learns that only it can fix the call.
-        let outbound_stranded = m.audio.io == AudioIo::Encoded && m.audio.format.codec != to;
+        // An encoded call's outbound bytes come from a source the APPLICATION built, in one codec.
+        // The switch still happens, because the RECEIVE side is what it is for -- the peer's
+        // packets have to be decoded and labelled as the grammar they are. The send side cannot
+        // follow by itself: the engine can re-point its own encoder, not the application's source.
+        // `on_encoded_audio` stops transmitting those bytes rather than sending them under a
+        // profile that accepts any nonempty payload (the peer would hear noise), until
+        // `encoded_source_follows`. This event is how the driver learns that it has to ask the
+        // source, and the application, when the source cannot, that only it can fix the call.
+        let outbound_stranded = m.audio.io == AudioIo::Encoded && m.source_format.codec != to;
         if self.media_stats.codec_switches >= CODEC_FLAP_LIMIT {
             return Err(CodecSwitchError::Latched);
         }
@@ -3102,12 +3106,19 @@ impl CallEngine {
         if outbound_stranded {
             self.outbox
                 .push_back(Output::Event(CallEvent::AudioCodecSourceIsFixed {
-                    sending: self.media.as_ref().map_or(from, |m| m.audio.format.codec),
+                    sending: self.media.as_ref().map_or(from, |m| m.source_format.codec),
                     peer_expects: to,
                     source,
                 }));
         }
         Ok(())
+    }
+
+    /// The encoded source emits the active format from here on.
+    pub fn encoded_source_follows(&mut self) {
+        if let Some(m) = self.media.as_mut() {
+            m.source_format = m.active_format;
+        }
     }
 
     /// The codec currently decoding and encoding this call's audio.
@@ -4890,17 +4901,17 @@ impl CallEngine {
         else {
             return;
         };
-        // The source is fixed to the FORMAT the call was built with, not just its codec: MLOW's
-        // escape and native Opus are both codec `Opus`, and the source supplies the escape's
-        // rewritten TOC (which is exactly what `accepts_encoded_payload` demands of it). Compared on
-        // the codec alone, a call downgraded off the escape kept handing those rewritten TOCs to a
-        // peer expecting RFC Opus, under a profile that accepts any nonempty payload.
+        // The source emits one FORMAT, not just one codec: MLOW's escape and native Opus are both
+        // codec `Opus`, and the source supplies the escape's rewritten TOC (which is exactly what
+        // `accepts_encoded_payload` demands of it). Compared on the codec alone, a call downgraded
+        // off the escape kept handing those rewritten TOCs to a peer expecting RFC Opus, under a
+        // profile that accepts any nonempty payload.
         //
         // That one pair is also the one the engine can repair itself: the escape's payload IS an
         // RFC Opus packet with one byte rewritten, so restoring the TOC costs a byte and no
         // transcode. Any other divergence has no such translation and is dropped, counted where a
         // call that cannot encode is already counted and announced once by `switch_audio_codec`.
-        let translated = if m.audio.format == m.active_format {
+        let translated = if m.source_format == m.active_format {
             None
         } else if let Some(payload) = translate_encoded_for_active_format(m, payload) {
             Some(payload)
@@ -9076,9 +9087,9 @@ mod tests {
         assert_eq!(codec, AudioCodec::Opus);
     }
 
-    // An `EncodedAudioSource` emits one codec for the life of the call: the application built it,
-    // it carries no per-frame codec, and the engine cannot re-point it the way it re-points its own
-    // encoder. When the peer turns out to speak the other grammar, the switch still has to happen
+    // An `EncodedAudioSource` emits one codec until it is asked for another: the application built
+    // it, it carries no per-frame codec, and the engine cannot re-point it the way it re-points its
+    // own encoder. When the peer turns out to speak the other grammar, the switch still has to happen
     // for the RECEIVE side -- but sending the source's bytes under the new profile would put MLow
     // on the wire labelled Opus, and that profile accepts any nonempty payload, so nothing would
     // catch it and the peer would hear noise.

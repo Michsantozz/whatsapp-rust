@@ -32,7 +32,7 @@ use crate::voip::group_media::GroupMediaError;
 use crate::voip::h264::VideoFrame;
 use crate::voip::rtp::{RTP_PAYLOAD_TYPE_H264, VIDEO_MEDIA_FRAME_INFO_IDR, parse_rtp_header};
 use crate::voip::transport::{RelayTransport, RelayTransportEvent};
-use crate::voip_control::MediaCloseReason;
+use crate::voip_control::{EncodedAudioSource, MediaCloseReason};
 
 /// The control vocabulary (group controls, video controls, the rekey answer, and their mailboxes)
 /// moved to the neutral contract so the control plane names them without the engine. Re-exported so
@@ -49,6 +49,8 @@ pub struct CallChannels {
     pub mic: async_channel::Receiver<Vec<i16>>,
     pub speaker: async_channel::Sender<Vec<i16>>,
     pub encoded_audio_in: async_channel::Receiver<Bytes>,
+    /// Who feeds `encoded_audio_in`, asked for another codec when the peer does not take that one.
+    pub encoded_audio_source: Option<Arc<dyn EncodedAudioSource>>,
     pub encoded_audio_out: async_channel::Sender<EncodedAudioFrame>,
     pub events: async_channel::Sender<CallEvent>,
     /// Caller-only: what the callee's `<accept>` taught us, delivered once so the drive loop can
@@ -830,7 +832,7 @@ async fn run_call_with_clock_and_wallclock(
     rt: Arc<dyn Runtime>,
     mut transport: Arc<dyn RelayTransport>,
     mut relay_events: async_channel::Receiver<RelayTransportEvent>,
-    channels: CallChannels,
+    mut channels: CallChannels,
     mut eng: CallEngine,
     now_ms: impl Fn() -> engine::Millis,
     wallclock_ms: u64,
@@ -976,6 +978,18 @@ async fn run_call_with_clock_and_wallclock(
                     }
                     if matches!(ev, CallEvent::Reaction { .. }) {
                         publish_reaction_event(&channels.events, &mut undelivered_reactions, ev);
+                        continue;
+                    }
+                    // Asked for the codec in use now: a later switch may already have replaced the
+                    // one this event names.
+                    if matches!(ev, CallEvent::AudioCodecSourceIsFixed { .. })
+                        && let Some(source) = &channels.encoded_audio_source
+                        && let Some(codec) = eng.active_audio_codec()
+                        && let Some(frames) = source.frames_in(codec)
+                    {
+                        channels.encoded_audio_in = frames;
+                        encoded_audio_open = true;
+                        eng.encoded_source_follows();
                         continue;
                     }
                     let keyframe_request = matches!(ev, CallEvent::VideoKeyframeNeeded);
@@ -2413,6 +2427,7 @@ mod tests {
             mic,
             speaker,
             encoded_audio_in: encoded_rx,
+            encoded_audio_source: None,
             encoded_audio_out: encoded_out_tx,
             events,
             rekey: None,
@@ -3556,6 +3571,7 @@ mod tests {
                 mic: mic_rx,
                 speaker: spk_tx,
                 encoded_audio_in: async_channel::unbounded::<Bytes>().1,
+                encoded_audio_source: None,
                 encoded_audio_out: async_channel::unbounded::<EncodedAudioFrame>().0,
                 events: ev_tx,
                 rekey: None,
@@ -3943,6 +3959,7 @@ mod tests {
                 mic: mic_rx,
                 speaker: spk_tx,
                 encoded_audio_in: async_channel::unbounded::<Bytes>().1,
+                encoded_audio_source: None,
                 encoded_audio_out: async_channel::unbounded::<EncodedAudioFrame>().0,
                 events: ev_tx,
                 rekey: None,

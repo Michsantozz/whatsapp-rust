@@ -13,7 +13,19 @@ use super::direct::{
     CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys, DirectCallState, GroupCallHost,
 };
 use super::facade::{drop_hosted_devices, keep_non_pkmsg_devices};
-use crate::client::{CallError, Client};
+use crate::client::{CallError, Client, ClientError};
+use crate::request::IqError;
+use crate::usync::DeviceSyncError;
+
+/// What the server refused keeps its code: a rate limit is worth another try later, and the rest
+/// is not.
+fn device_list_error(error: DeviceSyncError) -> CallError {
+    match error.into_iq() {
+        Ok(error @ IqError::ServerError { .. }) => CallError::Send(ClientError::Iq(error)),
+        Ok(error) => CallError::Setup(error.to_string()),
+        Err(error) => CallError::Setup(error.to_string()),
+    }
+}
 
 impl Client {
     pub(crate) fn direct_host(&self) -> Result<Arc<dyn DirectCallHost>, CallError> {
@@ -104,10 +116,9 @@ impl DirectCallHost for Client {
         if let Some(lid) = self.lid_pn_cache.get_current_lid(&peer.user).await {
             return Ok(Jid::new(lid.as_str(), Server::Lid));
         }
-        self.signal()
-            .get_user_devices(std::slice::from_ref(peer))
+        self.get_user_devices(std::slice::from_ref(peer))
             .await
-            .map_err(|error| CallError::Setup(error.to_string()))?;
+            .map_err(device_list_error)?;
         self.lid_pn_cache
             .get_current_lid(&peer.user)
             .await
@@ -207,10 +218,9 @@ impl GroupCallHost for Client {
 
     async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError> {
         Ok(drop_hosted_devices(
-            self.signal()
-                .get_user_devices(users)
+            self.get_user_devices(users)
                 .await
-                .map_err(|error| CallError::Setup(error.to_string()))?,
+                .map_err(device_list_error)?,
         ))
     }
 

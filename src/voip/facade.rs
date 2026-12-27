@@ -166,16 +166,16 @@ macro_rules! impl_audio_transition_methods {
         /// naming both codecs so the call can be retried on the right one.
         ///
         /// On an outgoing call the peer's answer arrives after media is up, so there is nothing to
-        /// refuse: the receive side switches -- inbound frames carry their own codec -- and the
-        /// send side stops, because this source emits the codec it was built with and the engine
-        /// cannot re-point it. The frames it keeps producing are dropped and counted in
-        /// `outbound_frames_without_encoder` rather than sent under a profile that would accept
-        /// them and leave the peer hearing noise. Both events fire, in this order:
-        /// [`AudioCodecSwitched`](wacore::voip_control::CallEvent::AudioCodecSwitched) and
-        /// [`AudioCodecSourceIsFixed`](wacore::voip_control::CallEvent::AudioCodecSourceIsFixed). Recovery
-        /// is to end this call and place a new one on the codec the peer named -- re-encoding in
-        /// place does not resume the outbound audio, since the format this call was built with is
-        /// what the engine compares against for its lifetime.
+        /// refuse: the receive side switches -- inbound frames carry their own codec --
+        /// [`AudioCodecSwitched`](wacore::voip_control::CallEvent::AudioCodecSwitched) fires, and the
+        /// source is asked for [`frames_in`](EncodedAudioSource::frames_in) the codec the peer
+        /// named, which the send side reads from then on.
+        ///
+        /// A source that has no such frames leaves the send side stopped. What it keeps producing
+        /// is dropped and counted in `outbound_frames_without_encoder` rather than sent under a
+        /// profile that would accept it and leave the peer hearing noise, and
+        /// [`AudioCodecSourceIsFixed`](wacore::voip_control::CallEvent::AudioCodecSourceIsFixed)
+        /// fires too. Recovery is then to end this call and place a new one on that codec.
         pub fn encoded_audio<S, K>(self, format: AudioFormat, source: S, sink: K) -> $ready
         where
             S: EncodedAudioSource,
@@ -7020,10 +7020,9 @@ mod tests {
         );
     }
 
-    // An `EncodedAudioSource` emits one codec for the life of the call and has nothing to be told
-    // a switch on, so a call whose negotiation lands on the other one is refused rather than
-    // answered: taking it would send MLow bytes in a profile that accepts any nonempty payload, and
-    // the peer would hear noise with nothing on this side noticing.
+    // What the peer takes is known before a call is answered, so one whose negotiation lands on the
+    // other codec is refused rather than answered: taking it would send MLow bytes in a profile that
+    // accepts any nonempty payload, and the peer would hear noise with nothing on this side noticing.
     #[tokio::test]
     async fn accept_refuses_a_fixed_encoded_codec_the_peer_did_not_negotiate() {
         use wacore::stanza::call::CAPABILITY_STANDARD_OPUS_OFFER;

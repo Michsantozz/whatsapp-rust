@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use super::MediaEncodedFrame;
+use super::{MediaAudioCodec, MediaEncodedFrame};
 
 /// A microphone source for a call: 60 ms / 960-sample mono i16 frames at 16 kHz.
 ///
@@ -31,6 +31,13 @@ pub trait AudioSink: Send + Sync + 'static {
 /// A source of complete codec payloads: one raw MLOW or profile-compatible Opus packet per item.
 pub trait EncodedAudioSource: Send + Sync + 'static {
     fn frames(&self) -> async_channel::Receiver<Bytes>;
+
+    /// The same audio in `codec` from here on, for a call whose peer turned out not to take the
+    /// format it was built with. A source that emits one codec for life answers `None`, and the
+    /// call goes on without outbound audio.
+    fn frames_in(&self, _codec: MediaAudioCodec) -> Option<async_channel::Receiver<Bytes>> {
+        None
+    }
 }
 
 /// A sink for decrypted codec payloads with their original RTP metadata.

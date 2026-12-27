@@ -522,6 +522,7 @@ fn build_channels(
     // Audio: the selected pair stays open; the other is a closed bounded(1) stub. The mute feed and
     // the video feeds are detached: each ends when the drive loop drops the receiver it writes to,
     // which happens when the drive task ends.
+    let mut encoded_audio_source = None;
     let (mic, speaker, encoded_audio_in, encoded_audio_out) = match ctx.audio {
         wacore::voip_control::MediaAudioPorts::Pcm { source, sink } => {
             let (mic_tx, mic_rx) = async_channel::bounded::<Vec<i16>>(MIC_CHANNEL_CAPACITY);
@@ -540,7 +541,9 @@ fn build_channels(
         wacore::voip_control::MediaAudioPorts::Encoded { source, sink } => {
             let (_mic_tx, mic_rx) = async_channel::bounded::<Vec<i16>>(1);
             let (speaker, _speaker_rx) = async_channel::bounded::<Vec<i16>>(1);
-            (mic_rx, speaker, source.frames(), sink.frames())
+            let frames = source.frames();
+            encoded_audio_source = Some(source);
+            (mic_rx, speaker, frames, sink.frames())
         }
         // The ports enum is non-exhaustive: a future I/O mode refuses with a typed setup error
         // instead of silently running with dead audio.
@@ -565,6 +568,7 @@ fn build_channels(
         mic,
         speaker,
         encoded_audio_in,
+        encoded_audio_source,
         encoded_audio_out,
         events,
         rekey,
