@@ -9,6 +9,9 @@
 //! round to the same f32 the WASM uses), so excessive-precision is allowed module-wide.
 #![allow(clippy::excessive_precision)]
 
+use super::smpl_lpc::smpl_nlsf2a;
+use super::smpl_lsf_quant::lsf_min_dist;
+
 pub(crate) const SMPL_ORDER: usize = 16;
 pub(crate) const SMPL_SUBFR_LEN: usize = 80; // 5 ms @ 16 kHz
 pub(crate) const SMPL_INTF_LEN: usize = 320; // 20 ms internal frame
@@ -21,8 +24,6 @@ const LTP_HIST_LEN: usize = SMPL_LTP_HIST + SMPL_INTF_LEN + 64;
 const SMPL_NLSF_WEIGHT_W_MAX: f32 = 999.9999;
 const SMPL_NLSF_WEIGHT_EPS: f32 = 0.0009999999;
 const SMPL_PI_F32: f32 = 3.1415927410125;
-const SMPL_STABILIZE_MAX_LOOPS: i32 = 1000;
-const SMPL_STABILIZE_EPS: f32 = 9.5367431640625e-07;
 
 /// 16-tap symmetric fractional-delay interpolation FIR (WASM mem 0xe8780, func 3523/3507).
 const SMPL_FIR16: [f32; 16] = [
@@ -51,7 +52,7 @@ pub(crate) struct SmplSynthTables {
     pub(crate) centroids: Vec<Vec<Vec<f32>>>,
     /// `[stage1][grid]` -> 16x16 decorrelation matrix (`mat[row][col]`).
     pub(crate) matrices: Vec<Vec<Vec<Vec<f32>>>>,
-    /// `[stage1]` -> 17 NLSF stabilize minimum spacings.
+    /// `[stage1]` -> the 17 minimum NLSF spacings of that class (unvoiced, voiced).
     pub(crate) min_spacing: Vec<Vec<f32>>,
     /// grid==16 base NLSF tables (selected INVERTED by signal type).
     pub(crate) grid16_w: Vec<Vec<f32>>,
@@ -146,7 +147,7 @@ pub(crate) fn smpl_reconstruct_nlsf(
         for k in 0..SMPL_ORDER {
             out[k] = base[k] + decorr[k] / w[k];
         }
-        smpl_stabilize_nlsf(&mut out, &t.min_spacing[stage1]);
+        lsf_min_dist(&mut out, &t.min_spacing[stage1]);
         return out;
     }
 
@@ -160,116 +161,8 @@ pub(crate) fn smpl_reconstruct_nlsf(
         }
         out[r] = acc;
     }
-    smpl_stabilize_nlsf(&mut out, &t.min_spacing[stage1]);
+    lsf_min_dist(&mut out, &t.min_spacing[stage1]);
     out
-}
-
-/// func 3533 (silk_NLSF_stabilize): enforce minimum spacing + ordering in the margin domain.
-fn smpl_stabilize_nlsf(nlsf: &mut [f32], min_spacing: &[f32]) {
-    const PI: f32 = SMPL_PI_F32;
-    const L: usize = SMPL_ORDER;
-    let mut marg = [0f32; L + 1];
-    marg[0] = nlsf[0] - min_spacing[0];
-    for i in 1..L {
-        marg[i] = nlsf[i] - nlsf[i - 1] - min_spacing[i];
-    }
-    marg[L] = PI - nlsf[L - 1] - min_spacing[L];
-
-    let argmin = |marg: &[f32; L + 1]| -> (f32, usize) {
-        let mut m = marg[0];
-        let mut idx = 0;
-        for (i, &v) in marg.iter().enumerate().take(L + 1).skip(1) {
-            if v < m {
-                m = v;
-                idx = i;
-            }
-        }
-        (m, idx)
-    };
-    let (mut min, mut sel) = argmin(&marg);
-    let mut loop_n = 0i32;
-    while min < 0.0 {
-        let d = loop_n as f32 * SMPL_STABILIZE_EPS - min;
-        if sel == 0 {
-            marg[0] += d;
-            marg[1] -= d;
-        } else if sel == L {
-            marg[L] += d;
-            marg[L - 1] -= d;
-        } else {
-            marg[sel] += d;
-            let half = d * 0.5;
-            marg[sel - 1] -= half;
-            marg[sel + 1] -= half;
-        }
-        let (m, s) = argmin(&marg);
-        min = m;
-        sel = s;
-        if min < 0.0 {
-            loop_n += 1;
-            if loop_n == SMPL_STABILIZE_MAX_LOOPS {
-                break;
-            }
-        }
-    }
-    nlsf[0] = min_spacing[0] + marg[0];
-    let mut run = nlsf[0];
-    for i in 1..L {
-        run = run + marg[i] + min_spacing[i];
-        nlsf[i] = run;
-    }
-}
-
-/// Stack-scratch bound for [`smpl_nlsf2a`]: the codec's LPC order is 16 and never varies, so this is
-/// a headroom constant, not a limit anyone is expected to reach.
-const SMPL_NLSF2A_MAX_ORDER: usize = 16;
-
-/// func 3513 (silk_NLSF2A): order-16 NLSF (radians) -> LPC coefficients a[0..16], a[0]=1.0.
-pub(crate) fn smpl_nlsf2a(nlsf: &[f32]) -> Vec<f32> {
-    let order = nlsf.len();
-    let half = order / 2;
-    // The LPC order is a fixed 16 and the working polynomials are `order/2 + 1` long, so they fit on
-    // the stack. Only the returned `a` needs the heap (the callers, including the `nlsf2a` closure
-    // `smpl_lpc_interpol` takes, are typed on `Vec<f32>`). This runs 4x per internal frame via the
-    // LSF quantizer and the per-subframe LPC interpolation.
-    debug_assert!(
-        order <= SMPL_NLSF2A_MAX_ORDER,
-        "LPC order {order} exceeds the stack scratch"
-    );
-    let mut cosv = [0f64; SMPL_NLSF2A_MAX_ORDER];
-    for (c, &x) in cosv.iter_mut().zip(nlsf) {
-        *c = (x as f64).cos();
-    }
-    let cosv = &cosv[..order];
-    let mut p = [0f64; SMPL_NLSF2A_MAX_ORDER / 2 + 1];
-    let mut q = [0f64; SMPL_NLSF2A_MAX_ORDER / 2 + 1];
-    smpl_nlsf_poly(&mut p, cosv, half, 0);
-    smpl_nlsf_poly(&mut q, cosv, half, 1);
-
-    let mut a = vec![0f32; order + 1];
-    a[0] = 1.0;
-    for k in 0..half {
-        let pt = p[k + 1] + p[k];
-        let qt = q[k + 1] - q[k];
-        a[k + 1] = (0.5 * (pt + qt)) as f32;
-        a[order - k] = (0.5 * (pt - qt)) as f32;
-    }
-    a
-}
-
-fn smpl_nlsf_poly(out: &mut [f64], cosv: &[f64], half: usize, parity: usize) {
-    out[0] = 1.0;
-    out[1] = -2.0 * cosv[parity];
-    for k in 1..half {
-        let c = -2.0 * cosv[2 * k + parity];
-        out[k + 1] = 2.0 * out[k - 1] + c * out[k];
-        let mut n = k;
-        while n > 1 {
-            out[n] += out[n - 2] + c * out[n - 1];
-            n -= 1;
-        }
-        out[1] += c;
-    }
 }
 
 /// func 3503 (order-16 LPC synthesis): out[n] = ex[n] - sum_{j=1..16} a[j]*out[n-j]. `state` holds

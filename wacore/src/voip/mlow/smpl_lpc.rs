@@ -387,18 +387,86 @@ fn lpc_stabilize(a: &mut [f32]) {
     }
 }
 
+/// Fraction bits of the polynomials below (silk `NLSF2A.c` `QA`).
+const NLSF2A_QA: u32 = 16;
+
+/// Even and odd line spectral frequencies interleaved in the order silk found most accurate.
+const NLSF2A_ORDERING_16: [usize; SMPL_LPC_ORDER] =
+    [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1];
+
+/// `smpl_NLSF2A`: NLSF (radians) -> monic LPC `A[0..16]`, `A[0] = 1`.
+///
+/// Deliberately silk's fixed-point conversion (`silk_NLSF2A_32`) and not the exact cosine: the codec
+/// rounds the NLSF to Q15 and reads `2*cos` off a 128-segment piecewise-linear table. The two
+/// disagree by up to 1e-3 per coefficient, and that is not a rounding detail. A voiced frame puts
+/// poles close to the unit circle, where such an error moves a formant's gain by several dB, so
+/// decoding real speech with the exact cosine plays it audibly softer and distorted than the sender
+/// meant while a synthetic tone still matches.
+pub(crate) fn smpl_nlsf2a(nlsf: &[f32]) -> [f32; SMPL_LPC_ORDER + 1] {
+    const HALF: usize = SMPL_LPC_ORDER / 2;
+    let mut cos_qa = [0i32; SMPL_LPC_ORDER];
+    for (&slot, &lsf) in NLSF2A_ORDERING_16.iter().zip(nlsf) {
+        let q15 = ((lsf * (32768.0 / SMPL_PI)).round() as i32).clamp(0, SILK_INT16_MAX);
+        let segment = (q15 >> 8) as usize;
+        let start = SILK_LSF_COS_TAB_FIX_Q12[segment];
+        let delta = SILK_LSF_COS_TAB_FIX_Q12[segment + 1] - start;
+        cos_qa[slot] =
+            silk_rshift_round((start << 8) + delta * (q15 & 0xff), 20 - NLSF2A_QA as i32);
+    }
+
+    let p = nlsf2a_poly(&cos_qa, 0);
+    let q = nlsf2a_poly(&cos_qa, 1);
+    let scale = 1.0 / (1i32 << (NLSF2A_QA + 1)) as f32;
+    let mut a = [0.0f32; SMPL_LPC_ORDER + 1];
+    a[0] = 1.0;
+    for k in 0..HALF {
+        let pt = p[k + 1].wrapping_add(p[k]);
+        let qt = q[k + 1].wrapping_sub(q[k]);
+        a[k + 1] = qt.wrapping_add(pt) as f32 * scale;
+        a[SMPL_LPC_ORDER - k] = pt.wrapping_sub(qt) as f32 * scale;
+    }
+    a
+}
+
+/// `silk_NLSF2A_find_poly`: the polynomial whose roots are every other entry of `cos_qa`.
+fn nlsf2a_poly(cos_qa: &[i32; SMPL_LPC_ORDER], parity: usize) -> [i32; SMPL_LPC_ORDER / 2 + 1] {
+    // silk_RSHIFT_ROUND64(silk_SMULL(a, b), QA)
+    let mul =
+        |a: i32, b: i32| -> i32 { ((((a as i64 * b as i64) >> (NLSF2A_QA - 1)) + 1) >> 1) as i32 };
+    let mut out = [0i32; SMPL_LPC_ORDER / 2 + 1];
+    out[0] = 1 << NLSF2A_QA;
+    out[1] = -cos_qa[parity];
+    for k in 1..SMPL_LPC_ORDER / 2 {
+        let c = cos_qa[2 * k + parity];
+        out[k + 1] = out[k - 1].wrapping_mul(2).wrapping_sub(mul(c, out[k]));
+        for n in (2..=k).rev() {
+            out[n] = out[n]
+                .wrapping_add(out[n - 2])
+                .wrapping_sub(mul(c, out[n - 1]));
+        }
+        out[1] = out[1].wrapping_sub(c);
+    }
+    out
+}
+
+/// `smpl_NLSF2A_stabilize`: [`smpl_nlsf2a`], then widened until the all-pole filter is stable.
+pub(crate) fn smpl_nlsf2a_stabilize(nlsf: &[f32]) -> [f32; SMPL_LPC_ORDER + 1] {
+    let mut a = smpl_nlsf2a(nlsf);
+    lpc_stabilize(&mut a);
+    a
+}
+
 /// Per-subframe interpolated LPC predcoefs (`smpl_lpc_interpol`, lsf_interpol_idx 0), and the updated
-/// `prev_lsf` (the last subframe's interpolated NLSF, carried to the next internal frame). `nlsf2a`
-/// is the decoder's NLSF->A. On a reset (`prev_lsf` all zero) `lsf` is copied into `prev_lsf`.
+/// `prev_lsf` (the last subframe's interpolated NLSF, carried to the next internal frame). On a reset
+/// (`prev_lsf` all zero) `lsf` is copied into `prev_lsf`.
 pub(crate) fn smpl_lpc_interpol(
     lsf: &[f32],
     prev_lsf: &[f32],
-    nlsf2a: impl Fn(&[f32]) -> Vec<f32>,
 ) -> (
     [[f32; SMPL_LPC_ORDER + 1]; SMPL_SUBFRS],
     [f32; SMPL_LPC_ORDER],
 ) {
-    smpl_lpc_interpol_idx(lsf, prev_lsf, 0, nlsf2a)
+    smpl_lpc_interpol_idx(lsf, prev_lsf, 0)
 }
 
 /// As [`smpl_lpc_interpol`] but for an explicit `lsf_interpol_idx` (the `smpl_lsf_interpol_4` row).
@@ -406,7 +474,6 @@ pub(crate) fn smpl_lpc_interpol_idx(
     lsf: &[f32],
     prev_lsf: &[f32],
     interpol_idx: usize,
-    nlsf2a: impl Fn(&[f32]) -> Vec<f32>,
 ) -> (
     [[f32; SMPL_LPC_ORDER + 1]; SMPL_SUBFRS],
     [f32; SMPL_LPC_ORDER],
@@ -429,14 +496,7 @@ pub(crate) fn smpl_lpc_interpol_idx(
                 ilsf[k] = (1.0 - w) * prev[k] + w * lsf[k];
             }
         }
-        let a = nlsf2a(&ilsf);
-        let mut pc = [0.0f32; SMPL_LPC_ORDER + 1];
-        for (i, &c) in a.iter().enumerate().take(SMPL_LPC_ORDER + 1) {
-            pc[i] = c;
-        }
-        pc[0] = 1.0;
-        lpc_stabilize(&mut pc);
-        predcoefs[j] = pc;
+        predcoefs[j] = smpl_nlsf2a_stabilize(&ilsf);
     }
     (predcoefs, ilsf)
 }
@@ -859,7 +919,7 @@ mod tests {
             let rec = smpl_reconstruct_nlsf(st, voiced, 0, grid, &stage2, &prev_nlsf);
             // The decoder reconstruction must match the captured qlsf (the synthesis envelope),
             // proving the grid/stage2 (incl. cond centroid 16) round-trip and the decoder rebuilds the
-            // same envelope, so no synthesis-time stabilization step is needed in the decoder.
+            // same envelope.
             let want = fvec(&r["qlsf"]);
             let rd = (0..SMPL_LPC_ORDER)
                 .map(|k| (rec[k] - want[k]).abs())

@@ -10,9 +10,8 @@
 //! Validated 60/60 bit-exact against the reference quantizer (see the test). It is the dominant fix
 //! for the frozen-grid mute and is now wired live in `analysis.rs`, fed the faithful front-end NLSF
 //! (`smpl_lpc::smpl_a2nlsf_16`). The earlier "resonant NLSF rings up" regression was a symptom of the
-//! WRONG LPC input (the old heuristic front-end), not a missing decoder stabilizer: the decoder's
-//! `smpl_reconstruct_nlsf` already reproduces the reference `qlsf` (proven in `smpl_lpc`'s
-//! `decoder_reconstructs_c_qlsf`), so no synthesis-time stabilization was needed.
+//! WRONG LPC input (the old heuristic front-end). `smpl_reconstruct_nlsf` rebuilds the `qlsf` picked
+//! here with the same `lsf_min_dist`, and synthesis stabilizes the filter it derives from it.
 #![allow(dead_code)] // serde-only fields + test-only reconstruction helpers
 #![allow(clippy::needless_range_loop)]
 #![allow(clippy::too_many_arguments)]
@@ -247,8 +246,9 @@ pub(crate) fn lsf_weights_laroia(lsf: &[f32]) -> [f32; SMPL_LPC_ORDER] {
     lsfw
 }
 
-/// Push LSFs apart so consecutive spacings exceed `min_dist`.
-fn lsf_min_dist(lsfs: &mut [f32], min_dist: &[f32]) {
+/// `SMPL_lsf_min_dist`: push LSFs apart so consecutive spacings exceed `min_dist`. Encoder and decoder
+/// both run it, on the table of the frame's own class; a set already far enough apart is untouched.
+pub(crate) fn lsf_min_dist(lsfs: &mut [f32], min_dist: &[f32]) {
     let n = SMPL_LPC_ORDER;
     let mut dlsfs = [0.0f32; SMPL_LPC_ORDER + 1];
     dlsfs[0] = lsfs[0] - min_dist[0];

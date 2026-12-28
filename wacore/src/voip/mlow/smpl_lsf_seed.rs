@@ -4,7 +4,7 @@
 //! is load-bearing (matmul accumulation, sqrt-then-reciprocal in `rot_apply_wght`, integer truncation
 //! in `dcmf_to_cmf`, scalar `unpack8`) so the rebuilt tables are bit-faithful.
 //!
-//! `min_spacing` and `lsf_extra` are NOT separate ROM: `min_spacing[v]` is `min_dist[1-v]`, and
+//! `min_spacing` and `lsf_extra` are NOT separate ROM: `min_spacing[v]` is `min_dist[v]`, and
 //! `lsf_extra` is the extra-symbol selector CDF carried in the seed. The decoder bounds-checks
 //! `sym < numQlvls`, so `valtables` is built at width `numQlvls` (no trailing read).
 //!
@@ -522,8 +522,8 @@ impl LsfSeedNested {
             lsf_extra: self.lsf_extra.clone(),
         };
 
-        // min_spacing[v] = min_dist[1-v] (the index swap), not separate ROM.
-        let min_spacing = vec![self.min_dist[1].clone(), self.min_dist[0].clone()];
+        // Not swapped, unlike grid16_w: `smpl_lsf_dequant` spaces a voiced frame by the voiced table.
+        let min_spacing = self.min_dist.clone();
 
         let synth = SmplSynthTables {
             valtables,

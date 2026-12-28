@@ -11,6 +11,7 @@
 use super::smpl_gennoise::{
     NoiseGenerator, smpl_celp_gen_noise, smpl_decode_resnrg, smpl_get_normalized_bitrate,
 };
+use super::smpl_lpc::smpl_nlsf2a_stabilize;
 use std::sync::OnceLock;
 
 const SMPL_LPC_ORDER: usize = 16;
@@ -86,41 +87,6 @@ fn smpl_dot_prod(a: &[f32], b: &[f32], l: usize) -> f32 {
     r
 }
 
-/// Order-16 NLSF (radians) -> LPC `a[0..16]`, a[0]=1.
-fn nlsf2a(nlsf: &[f32]) -> [f32; SMPL_LPC_ORDER + 1] {
-    let order = SMPL_LPC_ORDER;
-    let half = order / 2;
-    let cosv: Vec<f64> = nlsf.iter().map(|&x| (x as f64).cos()).collect();
-    let mut p = [0f64; SMPL_LPC_ORDER / 2 + 1];
-    let mut q = [0f64; SMPL_LPC_ORDER / 2 + 1];
-    nlsf_poly(&mut p, &cosv, half, 0);
-    nlsf_poly(&mut q, &cosv, half, 1);
-    let mut a = [0f32; SMPL_LPC_ORDER + 1];
-    a[0] = 1.0;
-    for k in 0..half {
-        let pt = p[k + 1] + p[k];
-        let qt = q[k + 1] - q[k];
-        a[k + 1] = (0.5 * (pt + qt)) as f32;
-        a[order - k] = (0.5 * (pt - qt)) as f32;
-    }
-    a
-}
-
-fn nlsf_poly(out: &mut [f64], cosv: &[f64], half: usize, parity: usize) {
-    out[0] = 1.0;
-    out[1] = -2.0 * cosv[parity];
-    for k in 1..half {
-        let c = -2.0 * cosv[2 * k + parity];
-        out[k + 1] = 2.0 * out[k - 1] + c * out[k];
-        let mut n = k;
-        while n > 1 {
-            out[n] += out[n - 2] + c * out[n - 1];
-            n -= 1;
-        }
-        out[1] += c;
-    }
-}
-
 /// Per-subframe interpolation of the LSF between `prev_lsf` and `lsf`, then NLSF->A. Returns the
 /// per-subframe A coefficients and writes the per-subframe interpolated LSF. Mutates `prev_lsf` to
 /// the last interpolated LSF (codec carries it across frames).
@@ -148,7 +114,7 @@ fn lpc_interpol(
                     ilsf[k] = prev_lsf[k] * (1.0 - interpol[j]) + lsf[k] * interpol[j];
                 }
             }
-            a_out[j] = nlsf2a(&ilsf);
+            a_out[j] = smpl_nlsf2a_stabilize(&ilsf);
         }
         prev_factor = interpol[j];
         lsfs_out[j] = ilsf;

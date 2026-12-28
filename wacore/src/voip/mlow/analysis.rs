@@ -30,7 +30,7 @@ use super::smpl_signal_mode::{VuvMode, smpl_get_signal_mode};
 use super::smpl_synth::{
     SMPL_INTF_LEN, SMPL_ORDER, SMPL_SUBFR_COUNT, SMPL_SUBFR_LEN, SMPL_VOICED_NORM_GAIN,
     SmplFrameSynth, SmplPitchSynth, SmplSynthTables, load_smpl_synth_tables, smpl_gain_lin,
-    smpl_nlsf2a, smpl_reconstruct_nlsf, synth_internal_frame,
+    smpl_reconstruct_nlsf, synth_internal_frame,
 };
 
 /// HP-history samples to carry for the LPC window buffer. The `lpcbuf` for internal frame 0 reaches
@@ -468,12 +468,7 @@ impl FrontEndLsf<'_> {
         // Committed NLSF = the envelope the decoder rebuilds from the wire (proven == C qlsf).
         let committed =
             smpl_reconstruct_nlsf(synth_t, voiced, 0, grid as usize, &stage2, prev_nlsf);
-        let a_vq = smpl_nlsf2a(&committed);
-        let mut predcoef = [0.0f32; 17];
-        for (i, &c) in a_vq.iter().enumerate().take(17) {
-            predcoef[i] = c;
-        }
-        predcoef[0] = 1.0;
+        let predcoef = super::smpl_lpc::smpl_nlsf2a(&committed);
         (grid, stage2, committed, predcoef)
     }
 }
@@ -816,8 +811,7 @@ fn smpl_lsf_interpol_search(
     coded_as_active_voice: bool,
 ) -> ([[f32; 17]; SMPL_SUBFR_COUNT], Vec<f32>, i32) {
     let residual_for = |idx: usize| -> ([[f32; 17]; SMPL_SUBFR_COUNT], Vec<f32>, f32) {
-        let (predcoefs, _ilsf) =
-            super::smpl_lpc::smpl_lpc_interpol_idx(brec, prev_lsfq, idx, smpl_nlsf2a);
+        let (predcoefs, _ilsf) = super::smpl_lpc::smpl_lpc_interpol_idx(brec, prev_lsfq, idx);
         let mut res = vec![0f32; SMPL_INTF_LEN];
         let mut sum_rms = 0.0f32;
         for sf in 0..SMPL_SUBFR_COUNT {
@@ -1257,7 +1251,7 @@ fn smpl_voiced_candidate(
     let (bgrid, bsym, brec, _predcoef) = fe.quantize(synth_t, 1, prev_nlsf);
 
     // Per-subframe interpolated LPC (same as the unvoiced path).
-    let (predcoefs, _ilsf) = super::smpl_lpc::smpl_lpc_interpol(&brec, fe.prev_lsfq, smpl_nlsf2a);
+    let (predcoefs, _ilsf) = super::smpl_lpc::smpl_lpc_interpol(&brec, fe.prev_lsfq);
     let mut res_lpc = vec![0f32; SMPL_INTF_LEN];
     for sf in 0..SMPL_SUBFR_COUNT {
         let r = smpl_analysis_residual_subfr(&predcoefs[sf], win_n, sf);
@@ -1600,7 +1594,7 @@ pub mod stage_bench {
                 };
                 let (_, _, brec, _) = fe.quantize(synth_t, 1, &prev_for_frame);
                 let (predcoefs, _) =
-                    super::super::smpl_lpc::smpl_lpc_interpol(&brec, &prev_for_frame, smpl_nlsf2a);
+                    super::super::smpl_lpc::smpl_lpc_interpol(&brec, &prev_for_frame);
                 s.lsf.push(LsfInputs {
                     a: a_f,
                     nlsf: nlsf_f,
