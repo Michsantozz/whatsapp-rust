@@ -9,7 +9,8 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::smpl_gennoise::{
-    NoiseGenerator, smpl_celp_gen_noise, smpl_decode_resnrg, smpl_get_normalized_bitrate,
+    NoiseGenerator, smpl_celp_gen_noise, smpl_decode_resnrg, smpl_filt_arma1,
+    smpl_get_normalized_bitrate,
 };
 use super::smpl_lpc::smpl_nlsf2a_stabilize;
 use std::sync::OnceLock;
@@ -39,6 +40,10 @@ const SMPL_DEC_ACB_HIGH_BOOST: [f32; 2] = [0.35, 0.18];
 const SMPL_LSF_INTERPOL_4: [[f32; 4]; 2] = [[0.55, 0.88, 1.0, 1.0], [0.3, 0.65, 0.95, 1.0]];
 /// Low-rate voiced excitation smoothing, `b0*x[n] + b1*x[n-1]`.
 const SMPL_LR_VOICED_TILT: [f32; 2] = [0.84, 0.16];
+/// Low-rate unvoiced pulse shaping (`smpl_uv_pulse_shaping_coefs[1]`): it spreads the few pulses such
+/// a subframe has, before the noise is added. High rate has enough pulses and skips it.
+const SMPL_LR_UV_PULSE_SHAPING_MA: [f32; 2] = [0.5, 0.1665];
+const SMPL_LR_UV_PULSE_SHAPING_AR: [f32; 2] = [1.0, -0.333];
 /// The same per-subframe LSF weights for the two-subframe (low-rate) layout.
 const SMPL_LSF_INTERPOL_2: [[f32; 2]; 2] = [[0.75, 1.0], [0.4, 0.95]];
 
@@ -321,6 +326,8 @@ pub(crate) struct CelpDecState {
     prev_nrgres: f32,
     /// The previous excitation sample, for the low-rate voiced tilt.
     lr_tilt: f32,
+    /// Low-rate unvoiced pulse shaping filter {MA, AR}, cleared by any subframe that skips it.
+    lr_uv_shaping: [f32; 2],
     /// Post-LPC HP (pitch-harmonic) postfilter state, persistent across the stream.
     hp: super::smpl_harmcomb::HpPostfilterState,
     /// Test-only capture of the per-subframe pre-noise excitation (`exc_pre`), 80/subframe.
@@ -342,6 +349,7 @@ impl Clone for CelpDecState {
             lsf_prev: self.lsf_prev,
             prev_nrgres: self.prev_nrgres,
             lr_tilt: self.lr_tilt,
+            lr_uv_shaping: self.lr_uv_shaping,
             hp: self.hp.clone(),
             #[cfg(test)]
             dbg_exc_pre: Vec::new(),
@@ -363,6 +371,7 @@ impl Clone for CelpDecState {
         self.lsf_prev = source.lsf_prev;
         self.prev_nrgres = source.prev_nrgres;
         self.lr_tilt = source.lr_tilt;
+        self.lr_uv_shaping = source.lr_uv_shaping;
         self.hp.copy_state_from(&source.hp);
         // `dbg_exc_pre` is deliberately not carried, for the reason above the `clone` impl.
     }
@@ -379,6 +388,7 @@ impl Default for CelpDecState {
             lsf_prev: [0.0; SMPL_LPC_ORDER],
             prev_nrgres: 0.0,
             lr_tilt: 0.0,
+            lr_uv_shaping: [0.0; 2],
             hp: super::smpl_harmcomb::HpPostfilterState::default(),
             #[cfg(test)]
             dbg_exc_pre: Vec::new(),
@@ -534,6 +544,21 @@ impl CelpDecState {
                 &gains.uv,
                 &mut noise,
             );
+            // After the noise, which is matched to the bare pulses, and not in the ACB history.
+            if low_rate && !params.voiced && params.sf_pulses[sf] > 0 {
+                let mut shaped = [0.0f32; SMPL_MAX_SF_LEN];
+                smpl_filt_arma1(
+                    &lpc_res[base..base + subfr_len],
+                    subfr_len,
+                    &SMPL_LR_UV_PULSE_SHAPING_MA,
+                    &SMPL_LR_UV_PULSE_SHAPING_AR,
+                    &mut self.lr_uv_shaping,
+                    &mut shaped,
+                );
+                lpc_res[base..base + subfr_len].copy_from_slice(&shaped[..subfr_len]);
+            } else {
+                self.lr_uv_shaping = [0.0; 2];
+            }
             for i in 0..subfr_len {
                 lpc_res[base + i] += noise[i];
             }

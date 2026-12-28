@@ -177,7 +177,7 @@ fn smpl_filt_ar1(x: &[f32], n: usize, coef: &[f32; 2], state: &mut [f32; 1], y: 
 }
 
 /// `smpl_filt_arma1`: MA1 then AR1, state {ma, ar}. Supports in-place (x==y) via a temp buffer.
-fn smpl_filt_arma1(
+pub(crate) fn smpl_filt_arma1(
     x: &[f32],
     n: usize,
     coef_ma: &[f32; 2],
